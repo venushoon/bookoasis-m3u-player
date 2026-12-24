@@ -41,7 +41,7 @@
     left: 0;
     width: 45px;
     height: 100%;
-    z-index: 998;
+    z-index: 19;
     background: transparent;
     pointer-events: auto;
 }
@@ -50,13 +50,14 @@
     display: block;
 }
 
-/* 슬라이드 토글 탭 핸들 */
+/* 슬라이드 토글 탭 핸들 — 터치 기기에서는 항상 보이므로, 호스트의 머리글·메뉴
+   (z-index 40~)를 덮지 않도록 목록(20)과 영상 정보(6)보다만 위에 둔다. */
 .m3u-sidebar-toggle-handle {
     position: absolute;
     top: 50%;
     left: 380px;
     transform: translateY(-50%);
-    z-index: 1000;
+    z-index: 21;
     width: 26px;
     height: 70px;
     background: #a855f7;
@@ -121,6 +122,41 @@
     visibility: visible !important;
     transform: translateY(-50%) translateX(0) !important;
     pointer-events: auto !important;
+}
+
+/* 호버가 안 되는 기기(휴대폰·태블릿): 손잡이를 항상 보이게 두고, 화면 왼쪽 끝
+   재생 버튼 터치를 가로채는 핫스팟은 끈다. */
+@media (hover: none) {
+    .m3u-container.sidebar-collapsed .m3u-sidebar-toggle-handle {
+        opacity: 0.8;
+        visibility: visible;
+        transform: translateY(-50%);
+        pointer-events: auto;
+    }
+
+    .m3u-container.sidebar-collapsed .m3u-sidebar-hotspot {
+        display: none;
+    }
+}
+
+/* 좁은 화면(script.js updateCompactLayout): 목록이 영상을 밀어내지 않고 위에 겹친다. */
+.m3u-container.m3u-compact .m3u-sidebar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: min(380px, calc(100% - 44px));
+    min-width: 0;
+    z-index: 20;
+    transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1), opacity 0.2s ease;
+}
+
+.m3u-container.m3u-compact.sidebar-collapsed .m3u-sidebar {
+    margin-left: 0;
+    transform: translateX(-100%);
+}
+
+.m3u-container.m3u-compact:not(.sidebar-collapsed) .m3u-sidebar-toggle-handle {
+    left: min(380px, calc(100% - 44px));
 }
 
 .m3u-sidebar-header {
@@ -428,6 +464,16 @@
     border-radius: 8px;
     pointer-events: none;
     z-index: 5;
+    max-width: 90%;
+    box-sizing: border-box;
+    text-align: center;
+}
+
+/* 재생 실패 안내 안의 재연결 버튼 — 안내 영역은 클릭을 통과시키므로 버튼만 다시 켠다. */
+.m3u-overlay-msg .m3u-btn-reconnect {
+    display: flex;
+    margin: 12px auto 0;
+    pointer-events: auto;
 }
 
 /* 채널 정보 오버레이 배너 — 평소엔 숨겨져 있다가 화면(m3u-player-wrapper)에

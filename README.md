@@ -1,4 +1,4 @@
-# 📺 ALIVE 라이브 플레이어 플러그인 (v1.9.0)
+# 📺 ALIVE 라이브 플레이어 플러그인 (v1.9.1)
 
 BookOasis 미디어 서버의 공식 저수준 프록시 API(`getProxyUrl`, `getStreamProxyUrl`)를 완벽하게 준수하여 실시간 IPTV 스트리밍 및 다중 EPG 편성표를 제공하는 풀페이지 플러그인입니다.
 

@@ -193,7 +193,18 @@
             return null;
         }
 
+        // 목록(380px)과 영상을 나란히 두기에 좁으면 목록을 영상 위에 겹쳐 띄운다.
+        // 호스트 사이드바 때문에 창 너비와 플러그인 너비가 다를 수 있어 미디어
+        // 쿼리 대신 컨테이너의 실제 너비로 판단한다(스타일은 .m3u-compact 참고).
+        const COMPACT_MAX_WIDTH = 720;
+
+        function updateCompactLayout() {
+            const width = container.clientWidth;
+            if (width > 0) container.classList.toggle('m3u-compact', width < COMPACT_MAX_WIDTH);
+        }
+
         function adjustContainerHeight() {
+            updateCompactLayout();
             const containerTop = container.getBoundingClientRect().top;
             const scrollAncestor = findScrollableAncestor(container);
             const bottom = scrollAncestor
@@ -276,6 +287,12 @@
         let currentChannel = window.__ALIVE_CACHE__.lastChannel || null;
         let hls = null;
         let epgTimer = null;
+        // 시간이 흐르면 "현재 방송" 표시를 다음 프로그램으로 넘기는 타이머.
+        let epgClockTimer = null;
+        let renderedEpgKey = '';
+        let epgLoadToken = 0;
+        // cleanupAll() 이후 뒤늦게 끝난 비동기 작업이 타이머를 다시 거는 것을 막는다.
+        let disposed = false;
         // 버그2 수정: hls.js가 에러 자체를 안 내는 "무음 정지"를 잡아내기 위한 워치독 타이머.
         // stopPlayback()에서도 정리해야 해서 모듈 스코프에 둔다.
         let playbackWatchdogTimer = null;
@@ -344,8 +361,16 @@
             }
         }
 
+        // 마우스가 없는 기기에서는 목록을 스크롤해도 mouseenter가 오지 않아 보고 있는
+        // 중에 사라지고, 다시 여는 손잡이도 호버로만 나타난다. 그래서 자동 숨김은
+        // 호버가 되는 기기에서만 쓴다.
+        function canHover() {
+            return !window.matchMedia || window.matchMedia('(hover: hover)').matches;
+        }
+
         function scheduleIdleHide() {
             clearIdleHideTimer();
+            if (!canHover()) return;
             idleHideTimer = setTimeout(() => {
                 if (!container.classList.contains('sidebar-collapsed')) {
                     container.classList.add('sidebar-collapsed');
@@ -360,10 +385,16 @@
             }
         }
 
-        sidebar.addEventListener('mouseenter', revealSidebarOnHover);
-        sidebar.addEventListener('mouseleave', scheduleIdleHide);
-        hotspot.addEventListener('mouseenter', revealSidebarOnHover);
-        btnSidebarToggle.addEventListener('mouseenter', revealSidebarOnHover);
+        // 터치하면 브라우저가 mouseenter를 흉내 낸 뒤 click을 보내서, 손잡이를 누르면
+        // 열리자마자 다시 닫힌다. 포인터 종류를 구분해 진짜 호버에만 반응한다.
+        const onHoverOnly = (handler) => (e) => {
+            if (e.pointerType !== 'touch') handler();
+        };
+        sidebar.addEventListener('pointerenter', onHoverOnly(revealSidebarOnHover));
+        sidebar.addEventListener('pointerleave', onHoverOnly(scheduleIdleHide));
+        hotspot.addEventListener('pointerenter', onHoverOnly(revealSidebarOnHover));
+        hotspot.addEventListener('click', revealSidebarOnHover);
+        btnSidebarToggle.addEventListener('pointerenter', onHoverOnly(revealSidebarOnHover));
 
         if (!isSidebarCollapsed) scheduleIdleHide();
 
@@ -474,12 +505,11 @@
             }
         }
 
-        // leavepictureinpicture/resize/waiting 리스너를 지금의 videoElement에 붙인다.
+        // leavepictureinpicture/resize 리스너를 지금의 videoElement에 붙인다.
         // 초기 1회 호출과, recreateVideoElement()로 노드를 교체한 직후 다시 붙일 때 둘 다 쓴다.
         function bindVideoElementListeners() {
             videoElement.addEventListener('leavepictureinpicture', handleVideoLeavePip);
             videoElement.addEventListener('resize', handleVideoResize);
-            videoElement.addEventListener('waiting', handleVideoWaiting);
         }
 
         // 브라우저에 따라 <video>에 붙은 MediaSource가 한 번 fatal 상태(네트워크 오류로
@@ -504,6 +534,7 @@
             fresh.controls = videoElement.controls;
             fresh.playsInline = true;
             fresh.muted = wasMuted;
+            fresh.volume = videoElement.volume;
 
             parent.insertBefore(fresh, nextSibling);
             parent.removeChild(videoElement);
@@ -512,6 +543,7 @@
         }
 
         function resetToInitialUI() {
+            playToken += 1; // 진행 중이던 경로 전환·복구 예약이 뒤늦게 재생을 되살리지 않게 한다
             stopPlayback();
             currentChannel = null;
             window.__ALIVE_CACHE__.lastChannel = null;
@@ -528,11 +560,17 @@
         }
 
         function cleanupAll() {
+            disposed = true;
+            playToken += 1;
             stopPlayback();
 
             if (epgTimer) {
                 clearInterval(epgTimer);
                 epgTimer = null;
+            }
+            if (epgClockTimer) {
+                clearInterval(epgClockTimer);
+                epgClockTimer = null;
             }
             if (visibilityObserver) visibilityObserver.disconnect();
             if (mutationObserver) mutationObserver.disconnect();
@@ -557,7 +595,6 @@
             if (videoElement) {
                 videoElement.removeEventListener('leavepictureinpicture', handleVideoLeavePip);
                 videoElement.removeEventListener('resize', handleVideoResize);
-                videoElement.removeEventListener('waiting', handleVideoWaiting);
             }
         }
 
@@ -703,10 +740,12 @@
 
         // ── host+소스 단위 프록시 필요 여부 학습 캐시 ─────────────────────────
         // "원본 URL 먼저 시도 → 실패시 프록시" 기본 전략은 그대로 유지하되,
-        // 특정 업스트림에서 반복적으로 실패해 프록시로 전환한 적이 있으면
-        // 그 사실을 기억해서, 같은 업스트림의 다른 채널까지 매번 헛된 원본
-        // 시도를 반복하지 않게 한다. 단, 서버 쪽(hls-proxy) 문제가 나중에
-        // 고쳐질 수도 있으니 TTL을 두어 일정 시간 뒤엔 다시 원본부터 검증한다.
+        // 원본은 실패하고 프록시로는 재생된 적이 있으면 그 사실을 기억해서, 같은
+        // 업스트림의 다른 채널까지 매번 헛된 원본 시도를 반복하지 않게 한다.
+        // 프록시로도 안 되는 채널은 그냥 죽은 채널이므로 기억하지 않는다 —
+        // 기억하면 같은 소스의 멀쩡한 채널까지 전부 프록시로 밀려난다.
+        // 단, 서버 쪽(hls-proxy) 문제가 나중에 고쳐질 수도 있으니 TTL을 두어
+        // 일정 시간 뒤엔 다시 원본부터 검증한다.
         //
         // 주의: 우리 릴레이 서버(예: s1f.oracle1126.duckdns.org)는 host 하나가
         // 쿼리스트링(s=chzzk, s=tving 등)만 바꿔서 서로 다른 업스트림(CHZZK,
@@ -770,6 +809,15 @@
             if (!key) return;
             const map = loadProxyRequiredMap();
             map[key] = Date.now();
+            saveProxyRequiredMap(map);
+        }
+
+        function forgetHostNeedsProxy(url) {
+            const key = getProxyLearningKey(url);
+            if (!key) return;
+            const map = loadProxyRequiredMap();
+            if (!(key in map)) return;
+            delete map[key];
             saveProxyRequiredMap(map);
         }
 
@@ -929,6 +977,10 @@
                 streamProxyMode: cfgStreamProxyMode ? cfgStreamProxyMode.value : 'auto',
             };
 
+            const playbackSettingChanged =
+                config.playbackMode !== (localStorage.getItem(LS.playbackMode) || 'smooth') ||
+                config.streamProxyMode !== getStreamProxyMode();
+
             // 서버 저장 실패에 대비한 로컬 백업(이 브라우저 한정 폴백)
             localStorage.setItem(LS.sources, JSON.stringify(config.sources));
             localStorage.setItem(LS.epgUrl1, config.epgUrl1);
@@ -949,6 +1001,8 @@
 
             closeModal();
             refreshAllSources(true);
+            // 버퍼·프록시 설정은 재생을 시작할 때만 읽으므로, 바뀌었으면 보던 채널을 다시 연다.
+            if (playbackSettingChanged && hasActiveSelection()) playChannel(currentChannel);
 
             if (!result.ok) {
                 alert(`서버 저장에 실패했습니다 (${result.message}).\n이 기기에만 임시로 저장된 상태이니, 다른 기기/새로고침 후에는 사라질 수 있습니다.`);
@@ -983,6 +1037,24 @@
             }
         }
 
+        // 이 화면에서 사용자가 고른 채널이 있는지. 재진입 직후 캐시에서 되살린
+        // lastChannel(아직 재생한 적 없음)과 구분하기 위해 playToken도 함께 본다.
+        function hasActiveSelection() {
+            return !!currentChannel && playToken > 0;
+        }
+
+        // 목록 관련 안내. 시청 중이면 영상을 가리지 않도록 알림(토스트)으로 보낸다.
+        function showListNotice(text) {
+            if (hasActiveSelection()) {
+                if (typeof window.showToast === 'function') window.showToast(text, 'error');
+                return;
+            }
+            if (videoOverlayMsg) {
+                videoOverlayMsg.textContent = text;
+                videoOverlayMsg.style.display = 'block';
+            }
+        }
+
         async function refreshAllSources(forceRefresh = false) {
             if (!forceRefresh && window.__ALIVE_CACHE__.loaded && window.__ALIVE_CACHE__.channels.length > 0) {
                 allChannels = window.__ALIVE_CACHE__.channels;
@@ -997,6 +1069,10 @@
                 } else if (!isAutoResumeEnabled()) {
                     resetToInitialUI();
                 }
+                // 메뉴를 나갔다 오면 이전 화면의 타이머는 정리된 상태이므로 여기서도
+                // 다시 걸어야 자동 갱신이 이어진다. 그 사이 갱신 주기가 지났으면 바로 받는다.
+                if (isEpgStale()) loadAllEPGs();
+                setupEpgInterval();
                 return;
             }
 
@@ -1015,10 +1091,7 @@
                 window.__ALIVE_CACHE__.loaded = true;
 
                 if (allChannels.length === 0) {
-                    if (videoOverlayMsg) {
-                        videoOverlayMsg.textContent = '[소스 관리]에서 M3U 주소를 등록해 주세요.';
-                        videoOverlayMsg.style.display = 'block';
-                    }
+                    showListNotice('[소스 관리]에서 M3U 주소를 등록해 주세요.');
                     channelCountBadge.textContent = '채널 0개';
                 } else {
                     if (!currentChannel && videoOverlayMsg) {
@@ -1036,7 +1109,8 @@
                         const found = allChannels.find(c => c.url === lastUrl);
                         if (found) playChannel(found);
                     }
-                } else {
+                } else if (!(forceRefresh && hasActiveSelection())) {
+                    // 시청 중에 새로고침·설정 저장을 눌렀을 때는 보던 방송을 끊지 않는다.
                     resetToInitialUI();
                 }
             } catch (err) {
@@ -1060,10 +1134,7 @@
                 return parseM3U(textData, sourceLabel);
             } catch (e) {
                 console.warn(`[ALIVE Player] ${sourceLabel} 로드 실패:`, e);
-                if (videoOverlayMsg) {
-                    videoOverlayMsg.textContent = `${sourceLabel} 로드 실패 (${e.message}). 주소를 확인해 주세요.`;
-                    videoOverlayMsg.style.display = 'block';
-                }
+                showListNotice(`${sourceLabel} 로드 실패 (${e.message}). 주소를 확인해 주세요.`);
                 return [];
             }
         }
@@ -1118,38 +1189,56 @@
             return channels;
         }
 
+        function getEpgIntervalMinutes() {
+            return parseInt(localStorage.getItem(LS.epgInterval) || '60', 10) || 0;
+        }
+
+        // 마지막으로 제대로 받은 뒤 갱신 주기가 지났는지 (수동 모드면 받은 적이 없을 때만)
+        function isEpgStale() {
+            const loadedAt = window.__ALIVE_CACHE__.epgLoadedAt || 0;
+            if (!loadedAt) return true;
+            const mins = getEpgIntervalMinutes();
+            return mins > 0 && Date.now() - loadedAt >= mins * 60 * 1000;
+        }
+
         async function loadAllEPGs() {
-            const epg1 = localStorage.getItem(LS.epgUrl1) || '';
-            const epg2 = localStorage.getItem(LS.epgUrl2) || '';
+            const cache = window.__ALIVE_CACHE__;
+            const token = ++epgLoadToken;
+            const urls = [localStorage.getItem(LS.epgUrl1) || '', localStorage.getItem(LS.epgUrl2) || ''];
 
-            if (!epg1 && !epg2) {
-                return;
-            }
+            const results = await Promise.all(urls.map((url) => (url ? fetchAndParseEPG(url) : {})));
+            if (token !== epgLoadToken) return; // 더 나중에 시작한 갱신이 있으면 그 결과를 쓴다
 
-            const p1 = epg1 ? fetchAndParseEPG(epg1) : Promise.resolve({});
-            const p2 = epg2 ? fetchAndParseEPG(epg2) : Promise.resolve({});
+            // 받기에 실패(null)하면 같은 주소로 받아 둔 기존 편성표를 그대로 둔다.
+            // 주소가 바뀌었거나 비워졌다면 옛 편성표를 남기지 않는다.
+            const loadedUrls = cache.epgUrls || ['', ''];
+            const keepOrReplace = (idx, previous) => (
+                results[idx] || (urls[idx] === loadedUrls[idx] ? previous : {})
+            );
+            epgData1 = keepOrReplace(0, epgData1);
+            epgData2 = keepOrReplace(1, epgData2);
 
-            const [data1, data2] = await Promise.all([p1, p2]);
-            epgData1 = data1;
-            epgData2 = data2;
-
-            window.__ALIVE_CACHE__.epgData1 = epgData1;
-            window.__ALIVE_CACHE__.epgData2 = epgData2;
+            cache.epgData1 = epgData1;
+            cache.epgData2 = epgData2;
+            cache.epgUrls = urls;
+            if (results.every(Boolean)) cache.epgLoadedAt = Date.now();
 
             renderChannelList();
             if (currentChannel) updateCurrentEpgDisplay(currentChannel);
         }
 
+        // 성공하면 편성 데이터, 실패하면 null을 돌려준다.
         async function fetchAndParseEPG(rawUrl) {
             try {
                 const targetUrl = await resolveProxyUrl(rawUrl);
                 const res = await fetch(targetUrl);
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                const xmlText = await res.text();
-                return parseXMLTV(xmlText);
+                const data = parseXMLTV(await res.text());
+                if (Object.keys(data).length === 0) throw new Error('편성 정보가 없는 응답');
+                return data;
             } catch (err) {
                 console.warn('[ALIVE Player] EPG 가져오기 실패:', err);
-                return {};
+                return null;
             }
         }
 
@@ -1283,7 +1372,9 @@
 
         function setupEpgInterval() {
             if (epgTimer) clearInterval(epgTimer);
-            const mins = parseInt(localStorage.getItem(LS.epgInterval) || '60', 10);
+            epgTimer = null;
+            if (disposed) return;
+            const mins = getEpgIntervalMinutes();
             if (mins > 0) {
                 epgTimer = setInterval(() => {
                     loadAllEPGs();
@@ -1291,15 +1382,33 @@
             }
         }
 
+        // 지금 목록에 보이는 채널들의 "현재 방송"을 한 줄로 요약한 값. 이 값이 달라졌을
+        // 때만 목록을 다시 그려, 스크롤·클릭 중에 불필요하게 갈아엎지 않는다.
+        function epgKeyOf(info) {
+            return info ? `${info.now.start.getTime()}${info.now.title}` : '';
+        }
+
+        function buildEpgKey() {
+            return filteredChannels.map((channel) => epgKeyOf(getEpgInfo(channel))).join('|');
+        }
+
+        epgClockTimer = setInterval(() => {
+            if (!isElementVisible(container)) return;
+            if (buildEpgKey() !== renderedEpgKey) renderChannelList();
+            if (currentChannel) updateCurrentEpgDisplay(currentChannel);
+        }, 30000);
+
         btnCheckHealth.onclick = async () => {
             if (filteredChannels.length === 0) return;
             healthStatusBadge.style.display = 'inline-block';
             healthStatusBadge.textContent = '점검 중 (0%)';
             btnCheckHealth.disabled = true;
 
-            // 이미 재생 중인 채널은 online이 자명하므로 점검 대상에서 제외 (동시접속 제한 회피)
-            const queue = filteredChannels.filter(c => !currentChannel || c.url !== currentChannel.url);
-            if (currentChannel) channelHealth[currentChannel.url] = 'online';
+            // 이미 재생 중인 채널은 online이 자명하므로 점검 대상에서 제외 (동시접속 제한 회피).
+            // 고르기만 하고 연결 중이거나 실패한 채널은 영상 데이터가 없으므로 똑같이 점검한다.
+            const playingUrl = (currentChannel && videoElement.readyState >= 2) ? currentChannel.url : null;
+            const queue = filteredChannels.filter(c => c.url !== playingUrl);
+            if (playingUrl) channelHealth[playingUrl] = 'online';
 
             const total = queue.length;
             let finished = 0;
@@ -1438,6 +1547,7 @@
         function renderChannelList() {
             if (!channelList) return;
             channelList.innerHTML = '';
+            const epgKeys = [];
 
             filteredChannels.forEach((channel) => {
                 const li = document.createElement('li');
@@ -1484,6 +1594,7 @@
                 details.appendChild(groupDiv);
 
                 const epgInfo = getEpgInfo(channel);
+                epgKeys.push(epgKeyOf(epgInfo));
                 if (epgInfo && epgInfo.now) {
                     const timeFormat = (d) => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
                     const epgDiv = document.createElement('div');
@@ -1494,9 +1605,17 @@
 
                 li.appendChild(details);
                 li.appendChild(favBtn);
-                li.onclick = () => playChannel(channel);
+                li.onclick = () => {
+                    playChannel(channel);
+                    // 좁은 화면에서는 목록이 영상을 덮고 있으므로 고르면 바로 비켜 준다.
+                    if (container.classList.contains('m3u-compact')) {
+                        clearIdleHideTimer();
+                        container.classList.add('sidebar-collapsed');
+                    }
+                };
                 channelList.appendChild(li);
             });
+            renderedEpgKey = epgKeys.join('|');
         }
 
         function resolutionLabel(height) {
@@ -1559,12 +1678,19 @@
             }
         }
 
+        function isFragOrKeyError(details) {
+            return [
+                Hls.ErrorDetails.FRAG_LOAD_ERROR,
+                Hls.ErrorDetails.FRAG_LOAD_TIMEOUT,
+                Hls.ErrorDetails.KEY_LOAD_ERROR,
+                Hls.ErrorDetails.KEY_LOAD_TIMEOUT,
+            ].includes(details);
+        }
+
         function getHlsConfig(mode) {
             const baseConfig = {
                 enableWorker: true,
                 liveDurationInfinity: true,
-                manifestLoadingTimeOut: 12000,
-                manifestLoadingMaxRetry: 5,
                 levelLoadingTimeOut: 12000,
                 levelLoadingMaxRetry: 5,
                 fragLoadingTimeOut: 18000,
@@ -1611,6 +1737,20 @@
             }
         }
 
+        // 재생 실패가 확정됐을 때의 안내와 재연결 버튼. 버튼은 안내 문구 안에 넣어 두면
+        // 다른 안내로 바뀔 때(textContent 교체) 함께 사라진다.
+        function showPlaybackFailure(channel) {
+            if (!videoOverlayMsg) return;
+            videoOverlayMsg.textContent = `${channel.name} 채널을 재생할 수 없습니다. 방송이 종료됐거나 연결이 막힌 채널입니다.`;
+            const btnReconnect = document.createElement('button');
+            btnReconnect.type = 'button';
+            btnReconnect.className = 'm3u-btn m3u-btn-primary m3u-btn-reconnect';
+            btnReconnect.textContent = '재연결';
+            btnReconnect.onclick = () => playChannel(channel);
+            videoOverlayMsg.appendChild(btnReconnect);
+            videoOverlayMsg.style.display = 'block';
+        }
+
         async function playChannel(channel) {
             if (!isElementVisible(container) && !isPipActive()) return;
 
@@ -1648,10 +1788,41 @@
                 playingOverlayHandler = null;
                 playingOverlayElement = null;
             }
+
+            // ── 재생 경로 ──────────────────────────────────────────────
+            // 시도할 경로를 순서대로 담아 두고, 하나가 실패하면 다음으로 넘어간다.
+            // 남은 경로가 없으면 실패를 확정해 안내와 재연결 버튼을 보여준다.
+            // - always: 서버 경유만 / off: 직접만
+            // - auto: 직접 → 서버 경유. CORS를 여는 CDN이면 직접이 더 빠르고 안정적이다.
+            //   최근 이 업스트림이 서버 경유로만 됐다고 학습돼 있으면 순서를 뒤집어
+            //   헛된 직접 시도를 건너뛰되, 서버 경유가 고장 나면 직접으로 돌아온다.
+            const proxyMode = getStreamProxyMode();
+            let pendingRoutes;
+            if (proxyMode === 'always') pendingRoutes = ['proxy'];
+            else if (proxyMode === 'off') pendingRoutes = ['direct'];
+            else pendingRoutes = shouldTryProxyFirst(channel.url) ? ['proxy', 'direct'] : ['direct', 'proxy'];
+
+            const failedRoutes = [];
+            let currentRoute = null;
+            let hasPlayed = false;    // 이번 시도에서 한 번이라도 화면이 나왔는지
+            let directPlayed = false; // 그중 직접 경로로 나온 적이 있는지
+            let recoveryCount = 0;    // 진행 없이 연속으로 복구를 시도한 횟수
+            let troubleSince = 0;     // 그 첫 복구를 시도한 시각
+
             const hideConnectingOverlay = () => {
                 playingOverlayHandler = null;
                 playingOverlayElement = null;
                 if (myToken !== playToken) return;
+                hasPlayed = true;
+                if (currentRoute === 'direct') {
+                    directPlayed = true;
+                    if (failedRoutes.includes('proxy')) forgetHostNeedsProxy(channel.url);
+                } else if (!directPlayed) {
+                    // 직접으로는 안 되고 서버 경유로만 나오는 채널: 도중에 끊겨도 직접
+                    // 경로로 보내지 않고, 다음부터 바로 서버 경유로 시작하도록 기억한다.
+                    pendingRoutes = [];
+                    if (failedRoutes.includes('direct')) markHostNeedsProxy(channel.url);
+                }
                 if (videoOverlayMsg && videoOverlayMsg.style.display !== 'none') {
                     videoOverlayMsg.style.display = 'none';
                 }
@@ -1661,17 +1832,113 @@
                     renderChannelList();
                 }
             };
-            playingOverlayHandler = hideConnectingOverlay;
-            playingOverlayElement = videoElement;
-            videoElement.addEventListener('playing', hideConnectingOverlay, { once: true });
+            function waitForPlaying() {
+                if (playingOverlayHandler) return;
+                playingOverlayHandler = hideConnectingOverlay;
+                playingOverlayElement = videoElement;
+                videoElement.addEventListener('playing', hideConnectingOverlay, { once: true });
+            }
+            waitForPlaying();
 
-            let usingProxyFallback = false;
+            // 보던 방송을 처음부터 다시 여는 동안에는 화면이 비므로 상태를 알려 준다.
+            function showReconnecting() {
+                if (!hasPlayed) return;
+                waitForPlaying();
+                if (videoOverlayMsg) {
+                    videoOverlayMsg.textContent = `${channel.name} 연결이 끊겨 다시 연결 중...`;
+                    videoOverlayMsg.style.display = 'block';
+                }
+            }
+
             // 버그1 수정: fatal이 아닌 에러(버퍼 스톨 등)도 완전히 무시하지 않도록 최근 발생 시각을 추적한다.
             let nonFatalStallTimestamps = [];
-            // 세그먼트(fragment) fatal 에러 횟수. 라이브 DVR 윈도우 밖으로 밀려나는 등
-            // 일시적 히컵으로도 세그먼트 하나가 fatal 처리될 수 있어서, 매니페스트/레벨
-            // 에러와 달리 딱 한 번만 보고 바로 프록시로 전환하지 않고 반복 확인한다.
-            let fragFatalErrorCount = 0;
+            // 매니페스트를 한 번이라도 읽었는지. 읽기 전의 fatal 에러는 startLoad()로
+            // 되살릴 수 없어(hls.js가 불러올 대상이 없음) 바로 다음 경로로 넘긴다.
+            let manifestParsed = false;
+            // 매니페스트는 열리는데 세그먼트나 복호화 키만 막힌 경로를 가려내기 위한 값.
+            // hls.js는 이 에러를 다른 조각으로 넘어가며 계속 non-fatal로만 알린다.
+            let fragLoaded = false;
+            let fragFailCount = 0;
+
+            function failPlayback(reason) {
+                if (myToken !== playToken) return;
+                console.error(`[ALIVE] ${channel.name} 재생 실패 확정:`, reason);
+                playToken += 1; // 이 시도에서 파생된 콜백을 모두 무효화
+                stopPlayback();
+                // 브라우저에 따라 디코더가 복구되지 않는 경우가 있으니 다음 재생은
+                // 새 <video> 노드로 시작한다.
+                videoNeedsRecreate = true;
+                channelHealth[channel.url] = 'offline';
+                window.__ALIVE_CACHE__.channelHealth = channelHealth;
+                renderChannelList();
+                showPlaybackFailure(channel);
+            }
+
+            async function startNextRoute(reason) {
+                if (myToken !== playToken) return;
+                if (currentRoute) failedRoutes.push(currentRoute);
+                const nextRoute = pendingRoutes.shift();
+                if (!nextRoute) {
+                    failPlayback(reason);
+                    return;
+                }
+                if (currentRoute) {
+                    console.warn(`[ALIVE] ${currentRoute === 'proxy' ? '서버 경유' : '직접'} 재생 실패(${reason}), ${nextRoute === 'proxy' ? '서버 경유로' : '직접 재생으로'} 전환...`);
+                }
+                // 직접으로 잘 나오던 방송이면, 서버 경유가 안 될 때 돌아올 수 있게 남겨 둔다.
+                if (currentRoute === 'direct' && directPlayed && failedRoutes.length === 1) {
+                    pendingRoutes.push('direct');
+                }
+                currentRoute = nextRoute;
+                recoveryCount = 0;
+                troubleSince = 0;
+                showReconnecting();
+                // 전환을 기다리는 동안 이전 경로의 에러가 또 들어와 경로를 두 번 넘기지
+                // 않도록 먼저 완전히 멈춘다.
+                stopPlayback();
+
+                if (nextRoute === 'direct') {
+                    startHlsPlayback(channel.url);
+                    return;
+                }
+
+                let proxiedUrl = null;
+                try {
+                    proxiedUrl = await resolveStreamUrl(channel.url);
+                } catch (e) {
+                    console.warn('[ALIVE] 서버 경유 주소를 만들지 못했습니다:', e);
+                }
+                if (myToken !== playToken) return;
+                if (!isElementVisible(container) && !isPipActive()) return;
+                // 미등록 도메인이면 원본 주소가 그대로 돌아온다. 직접 재생이 이미 실패했다면
+                // 같은 주소이므로 서버 경유로 치지 않고 다음 경로로 넘긴다.
+                const sameAsDirect = proxiedUrl === unwrapProxyUrl(channel.url);
+                if (!proxiedUrl || (sameAsDirect && failedRoutes.includes('direct'))) {
+                    startNextRoute('서버 경유 불가');
+                    return;
+                }
+                startHlsPlayback(proxiedUrl);
+            }
+
+            // 같은 경로에서 복구를 시도하되, 진행 없이 되풀이되면 다음 경로로 넘긴다.
+            // 처음부터 안 나오는 경로는 한 번만 더 해 보고, 잘 나오던 방송은 방송 서버가
+            // 잠깐 끊겼을 가능성이 크므로 시간을 두고 기다려 준다.
+            function recoverOrMoveOn(reason, recover) {
+                const now = Date.now();
+                if (!troubleSince) troubleSince = now;
+                recoveryCount += 1;
+                const patienceMs = pendingRoutes.length > 0 ? 10000 : 20000;
+                const giveUp = hasPlayed ? (now - troubleSince > patienceMs) : (recoveryCount > 1);
+                if (giveUp) {
+                    startNextRoute(reason);
+                    return;
+                }
+                const target = hls;
+                setTimeout(() => {
+                    if (myToken !== playToken || hls !== target) return;
+                    recover();
+                }, Math.min((recoveryCount - 1) * 2000, 6000));
+            }
 
             // 버그2 수정: hls.js가 에러를 아예 내지 않는 "무음 정지"를 잡아내기 위한 워치독.
             // 재생 중(paused 아님)인데 videoElement.currentTime이 일정 시간 이상 전혀 진행되지
@@ -1685,6 +1952,7 @@
                 const CHECK_INTERVAL_MS = 3000;
                 let lastCurrentTime = -1;
                 let lastProgressAt = Date.now();
+                let progressTicks = 0;
 
                 playbackWatchdogTimer = setInterval(() => {
                     if (myToken !== playToken) {
@@ -1699,46 +1967,62 @@
                     if (nowCurrentTime !== lastCurrentTime) {
                         lastCurrentTime = nowCurrentTime;
                         lastProgressAt = Date.now();
+                        progressTicks += 1;
+                        if (progressTicks >= 3) { // 안정적으로 다시 나오고 있음
+                            recoveryCount = 0;
+                            troubleSince = 0;
+                        }
                         return;
                     }
+                    progressTicks = 0;
 
                     const stalledFor = Date.now() - lastProgressAt;
                     if (stalledFor >= STALL_THRESHOLD_MS) {
                         console.warn(`[ALIVE] 워치독: 에러 없이 ${Math.round(stalledFor / 1000)}초간 재생 진행 없음, 강제 복구 시도...`);
                         lastProgressAt = Date.now(); // 매 체크마다 반복 트리거되지 않도록 기준 시각 갱신
 
-                        // 아직 원본(무프록시) URL로 재생 중인데 에러 이벤트 하나 없이 멈춰있다면,
-                        // hls.js 내부 복구(recoverMediaError/startLoad)로는 못 푸는 CORS성 무음
-                        // 정지일 가능성이 높다. 이 경우 매니페스트/레벨 에러와 동일하게 프록시로
-                        // 전환하고, 이 host를 학습해둔다.
-                        if (!usingProxyFallback && canUseStreamProxy()) {
-                            console.warn('[ALIVE] 워치독: 원본 URL 무음 정지로 판단, 프록시로 전환 시도...');
-                            usingProxyFallback = true;
-                            markHostNeedsProxy(channel.url);
-                            resolveStreamUrl(channel.url).then((proxiedUrl) => {
-                                if (myToken === playToken) startHlsPlayback(proxiedUrl);
-                            });
+                        // 화면이 한 번도 안 나왔고 다른 경로가 남아 있으면, hls.js 내부 복구로는
+                        // 못 푸는 CORS성 무음 정지일 가능성이 높으니 바로 넘어간다.
+                        if (!hasPlayed && pendingRoutes.length > 0) {
+                            startNextRoute('재생 진행 없음');
                             return;
                         }
 
-                        if (hls) {
-                            try {
-                                hls.recoverMediaError();
-                            } catch (e) {}
-                            hls.startLoad();
-                        } else if (myToken === playToken) {
-                            startHlsPlayback(streamUrl);
-                        }
+                        recoverOrMoveOn('재생 진행 없음', () => {
+                            if (hls) {
+                                try {
+                                    hls.recoverMediaError();
+                                } catch (e) {}
+                                hls.startLoad();
+                            } else {
+                                startHlsPlayback(streamUrl);
+                            }
+                        });
                     }
                 }, CHECK_INTERVAL_MS);
             }
 
             function startHlsPlayback(streamUrl) {
+                manifestParsed = false;
+                fragLoaded = false;
+                fragFailCount = 0;
+
                 if (window.Hls && Hls.isSupported()) {
                     stopPlayback();
 
                     const playbackMode = localStorage.getItem(LS.playbackMode) || 'smooth';
                     const hlsConfig = getHlsConfig(playbackMode);
+                    // 다른 경로가 남아 있거나 바깥에서 재연결을 되풀이하는 중이면 막힌 서버를
+                    // 오래 붙잡지 않는다. 무응답은 한 번에 12초씩 걸리므로 재시도를 더 줄인다.
+                    const quickGiveUp = pendingRoutes.length > 0 || hasPlayed;
+                    hlsConfig.manifestLoadPolicy = {
+                        default: {
+                            maxTimeToFirstByteMs: 12000,
+                            maxLoadTimeMs: 12000,
+                            timeoutRetry: { maxNumRetry: quickGiveUp ? 0 : 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+                            errorRetry: { maxNumRetry: quickGiveUp ? 2 : 4, retryDelayMs: 1000, maxRetryDelayMs: 8000 },
+                        },
+                    };
 
                     hls = new Hls(hlsConfig);
                     hls.loadSource(streamUrl);
@@ -1746,7 +2030,13 @@
                     nonFatalStallTimestamps = [];
                     startPlaybackWatchdog(streamUrl);
 
+                    hls.on(Hls.Events.FRAG_LOADED, () => {
+                        fragLoaded = true;
+                        fragFailCount = 0;
+                    });
+
                     hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                        manifestParsed = true;
                         if (isElementVisible(container) || isPipActive()) {
                             videoElement.play().catch(() => {});
                         } else {
@@ -1771,6 +2061,18 @@
                             // 반복되면(내부 복구가 안 먹히고 있다는 뜻) 명시적으로 복구를 강제한다.
                             console.warn('[ALIVE] non-fatal 오류 감지:', data.type, data.details);
 
+                            // 조각을 하나도 못 받은 채 실패만 이어지면 이 경로는 막힌 것이다
+                            // (티빙 등 다단계 CDN에서 흔함). 받던 중의 일시적 실패는 라이브
+                            // 윈도우 밖으로 밀려난 경우도 있으니 hls.js 복구와 워치독에 맡긴다.
+                            // 마지막 경로에서는 성급히 포기하지 않도록 더 지켜본다.
+                            if (isFragOrKeyError(data.details) && !fragLoaded) {
+                                fragFailCount += 1;
+                                if (fragFailCount >= (pendingRoutes.length > 0 ? 3 : 10)) {
+                                    startNextRoute(data.details);
+                                    return;
+                                }
+                            }
+
                             if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
                                 const now = Date.now();
                                 nonFatalStallTimestamps.push(now);
@@ -1786,56 +2088,37 @@
                             return;
                         }
 
-                        const isManifestOrLevelError = [
-                            Hls.ErrorDetails.MANIFEST_LOAD_ERROR,
-                            Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT,
-                            Hls.ErrorDetails.LEVEL_LOAD_ERROR,
-                            Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT,
-                        ].includes(data.details);
+                        if (!manifestParsed) {
+                            if (hasPlayed && pendingRoutes.length === 0) {
+                                // 보던 방송을 마지막 경로로 다시 여는 중이면 서버가 돌아올 시간을 준다.
+                                recoverOrMoveOn(data.details, () => startHlsPlayback(streamUrl));
+                            } else {
+                                startNextRoute(data.details);
+                            }
+                            return;
+                        }
 
-                        // 매니페스트는 성공했지만 실제 세그먼트(fragment)만 막히는 CDN이 있다
-                        // (티빙 등 다단계 CDN에서 흔함) — 이 경우도 원본 URL이 안 되는 것으로
-                        // 보고 프록시로 넘겨야, 막힌 원본을 startLoad()로 무한 재시도하지 않는다.
-                        // 다만 세그먼트 fatal 에러는 라이브 DVR 윈도우 밖으로 밀려나는 등
-                        // "완전히 막힘"이 아니라 "일시적 히컵"으로도 한 번은 날 수 있어서,
-                        // 매니페스트/레벨 에러(사실상 접속 자체가 안 되는 강한 신호)와 달리
-                        // 첫 발생에 바로 전환하지 않고 반복(2회 이상) 확인한다.
-                        const isFragError = [
-                            Hls.ErrorDetails.FRAG_LOAD_ERROR,
-                            Hls.ErrorDetails.FRAG_LOAD_TIMEOUT,
-                        ].includes(data.details);
-                        if (isFragError) fragFatalErrorCount += 1;
-
-                        const isEarlyLoadError = isManifestOrLevelError || (isFragError && fragFatalErrorCount >= 2);
+                        // 화면이 나오기 전의 레벨(플레이리스트) 실패는 접속이 막혔다는 강한
+                        // 신호다. 조각·키는 하나도 못 받았을 때만 막힌 것으로 본다.
+                        const isLevelError = data.details === Hls.ErrorDetails.LEVEL_LOAD_ERROR ||
+                            data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT;
+                        const isBlockedFrag = isFragOrKeyError(data.details) && !fragLoaded;
+                        if (!hasPlayed && (isLevelError || isBlockedFrag) && pendingRoutes.length > 0) {
+                            startNextRoute(data.details);
+                            return;
+                        }
 
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
-                                if (isEarlyLoadError && !usingProxyFallback && canUseStreamProxy()) {
-                                    console.warn('[ALIVE] 원본 URL 재생 실패, 프록시 경유로 재시도...');
-                                    usingProxyFallback = true;
-                                    markHostNeedsProxy(channel.url);
-                                    resolveStreamUrl(channel.url).then((proxiedUrl) => {
-                                        if (myToken === playToken) startHlsPlayback(proxiedUrl);
-                                    });
-                                    return;
-                                }
                                 console.warn('[ALIVE] 네트워크 지연 감지, 스트림 재연결...');
-                                hls.startLoad();
+                                recoverOrMoveOn(data.details, () => hls.startLoad());
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
                                 console.warn('[ALIVE] 미디어 버퍼 스톨 복구 시도...');
-                                hls.recoverMediaError();
+                                recoverOrMoveOn(data.details, () => hls.recoverMediaError());
                                 break;
                             default:
-                                console.error('[ALIVE] 스트림 fatal 오류:', data);
-                                stopPlayback();
-                                // 이 채널은 완전히 실패한 것으로 확정 — 브라우저에 따라 디코더가
-                                // 복구되지 않는 경우가 있으니 다음 채널은 새 <video> 노드로 시작한다.
-                                videoNeedsRecreate = true;
-                                if (videoOverlayMsg) {
-                                    videoOverlayMsg.textContent = '스트림이 일시 중단되었습니다. [재연결]을 눌러주세요.';
-                                    videoOverlayMsg.style.display = 'block';
-                                }
+                                startNextRoute(data.details);
                                 break;
                         }
                     });
@@ -1855,22 +2138,13 @@
                         if (!(isElementVisible(container) || isPipActive())) return;
                         console.warn('[ALIVE] 네이티브 재생 오류 감지:', videoElement.error);
 
-                        if (!usingProxyFallback && canUseStreamProxy()) {
-                            usingProxyFallback = true;
-                            markHostNeedsProxy(channel.url);
-                            resolveStreamUrl(channel.url).then((proxiedUrl) => {
-                                if (myToken === playToken) startHlsPlayback(proxiedUrl);
+                        if (hasPlayed) {
+                            recoverOrMoveOn('네이티브 재생 오류', () => {
+                                showReconnecting();
+                                startHlsPlayback(streamUrl);
                             });
                         } else {
-                            console.error('[ALIVE] 네이티브 재생 프록시 경유에도 실패:', videoElement.error);
-                            stopPlayback();
-                            // hls.js 경로와 동일하게, 프록시까지 실패한 최종 실패이므로
-                            // 다음 채널은 새 <video> 노드로 시작한다.
-                            videoNeedsRecreate = true;
-                            if (videoOverlayMsg) {
-                                videoOverlayMsg.textContent = '스트림이 일시 중단되었습니다. [재연결]을 눌러주세요.';
-                                videoOverlayMsg.style.display = 'block';
-                            }
+                            startNextRoute('네이티브 재생 오류');
                         }
                     };
                     videoElement.addEventListener('error', nativeVideoErrorHandler);
@@ -1878,6 +2152,7 @@
                     videoElement.src = streamUrl;
                     startPlaybackWatchdog(streamUrl);
                     videoElement.addEventListener('loadedmetadata', () => {
+                        if (myToken !== playToken) return;
                         if (isElementVisible(container) || isPipActive()) {
                             videoElement.play().catch(() => {});
                         } else {
@@ -1885,40 +2160,14 @@
                         }
                         updateResolutionBadge(videoElement.videoHeight);
                     }, { once: true });
+                } else {
+                    failPlayback('HLS를 지원하지 않는 브라우저');
                 }
             }
 
             updateResolutionBadge(null);
 
-            // 스트림 프록시 모드에 따라 시작 URL을 정한다.
-            // - always: 처음부터 서버 경유로 시작한다 (직접 재생 시도 자체를 안 함).
-            // - auto: 기본 전략은 "원본 채널 URL(무프록시)로 먼저 시도" — CORS를 여는
-            //   CDN이면 이게 더 빠르고 안정적이다. 다만 이 채널의 host가 최근에 원본으로는
-            //   안 되고 프록시가 필요하다고 학습된 적이 있으면(TTL 이내), 매번 실패할 게
-            //   뻔한 원본 시도를 건너뛰고 바로 프록시로 시작해 대기/깜빡임을 없앤다.
-            // - off: 서버 경유를 쓰지 않고 원본으로만 재생한다 (아래 폴백들도 전부 비활성).
-            const proxyMode = getStreamProxyMode();
-            if (proxyMode === 'always') {
-                usingProxyFallback = true;
-                console.warn('[ALIVE] 스트림 프록시 모드=항상 서버 경유, 프록시로 바로 시작...');
-                resolveStreamUrl(channel.url).then((proxiedUrl) => {
-                    if (myToken === playToken) startHlsPlayback(proxiedUrl);
-                });
-            } else if (proxyMode !== 'off' && shouldTryProxyFirst(channel.url)) {
-                usingProxyFallback = true;
-                console.warn('[ALIVE] 이 host는 최근 프록시가 필요했던 것으로 학습됨, 프록시로 바로 시작...');
-                resolveStreamUrl(channel.url).then((proxiedUrl) => {
-                    if (myToken === playToken) startHlsPlayback(proxiedUrl);
-                });
-            } else {
-                startHlsPlayback(channel.url);
-            }
-        }
-
-        function handleVideoWaiting() {
-            if (hls && !videoElement.paused && (isElementVisible(container) || isPipActive())) {
-                hls.startLoad();
-            }
+            startNextRoute();
         }
 
         function moveToAdjacentChannel(direction) {
